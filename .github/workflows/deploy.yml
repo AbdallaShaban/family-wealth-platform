@@ -6,11 +6,22 @@ on:
       - main
     tags:
       - 'v*'
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
 
 concurrency:
   group: production-deploy
   cancel-in-progress: false
+
+env:
+  # Floors, not exact counts.
+  # These are minimums the repository must never fall below. Adding a migration
+  # or a table no longer breaks the build; losing one does. Raise a floor only
+  # when a schema change genuinely makes the old minimum obsolete.
+  MIN_MIGRATIONS: '36'
+  MIN_TABLES: '58'
 
 jobs:
   # --------------------------------------------------------------------------
@@ -35,7 +46,7 @@ jobs:
 
       - name: Get pnpm Store Directory
         shell: bash
-        run: echo "STORE_PATH=$(pnpm store path --silent)" >> $GITHUB_ENV
+        run: echo "STORE_PATH=$(pnpm store path --silent)" >> "$GITHUB_ENV"
 
       - name: Setup pnpm Cache
         uses: actions/cache@v4
@@ -48,34 +59,78 @@ jobs:
       - name: Install Dependencies (Frozen Lockfile)
         run: pnpm install --frozen-lockfile
 
-      - name: Verify Invariants (58 Tables, 36 Migrations, MySQL Only)
+      - name: Verify Invariants (MySQL only, migration sequence, schema floors)
         shell: bash
         run: |
-          echo "Verifying migration files count..."
-          MIGRATION_COUNT=$(find drizzle -maxdepth 1 -name "*.sql" | wc -l)
-          if [ "$MIGRATION_COUNT" -ne 36 ]; then
-            echo "ERROR: Expected exactly 36 migration SQL files, found $MIGRATION_COUNT"
+          set -euo pipefail
+
+          echo "::group::Migrations"
+          mapfile -t files < <(find drizzle -maxdepth 1 -name '*.sql' -printf '%f\n' | sort)
+          count=${#files[@]}
+          echo "Found $count migration files (floor: $MIN_MIGRATIONS)"
+          if [ "$count" -lt "$MIN_MIGRATIONS" ]; then
+            echo "::error::Expected at least $MIN_MIGRATIONS migration files, found $count"
             exit 1
           fi
-          echo "Migration files verified: 36"
 
-          echo "Verifying MySQL schema table definitions..."
-          TABLE_COUNT=$(grep -c "export const [A-Za-z0-9_]* = mysqlTable(" drizzle/schema.ts || true)
-          if [ "$TABLE_COUNT" -ne 58 ]; then
-            echo "ERROR: Expected exactly 58 mysqlTable definitions, found $TABLE_COUNT"
+          # Sequence integrity: every file must be NNNN_name.sql, contiguous from 0000.
+          # This is what actually protects the migration history, not a fixed total.
+          index=0
+          for file in "${files[@]}"; do
+            expected=$(printf '%04d' "$index")
+            case "$file" in
+              "${expected}"_*) ;;
+              *)
+                echo "::error::Migration sequence broken at position $index: expected ${expected}_*.sql, found $file"
+                exit 1
+                ;;
+            esac
+            if [ ! -s "drizzle/$file" ]; then
+              echo "::error::Migration file is empty: $file"
+              exit 1
+            fi
+            index=$((index + 1))
+          done
+          echo "Sequence OK: 0000 .. $(printf '%04d' $((count - 1))) with no gaps"
+
+          journal="drizzle/meta/_journal.json"
+          if [ -f "$journal" ]; then
+            entries=$(node -e "const j=require('./$journal');process.stdout.write(String((j.entries||[]).length))")
+            echo "Journal entries: $entries, migration files: $count"
+            if [ "$entries" -ne "$count" ]; then
+              echo "::error::$journal lists $entries entries but $count migration files exist. Run 'pnpm db:migrate' to regenerate the journal."
+              exit 1
+            fi
+          else
+            echo "::warning::$journal not found, journal consistency check skipped"
+          fi
+          echo "::endgroup::"
+
+          echo "::group::Schema"
+          tables=$(grep -cE '^export const [A-Za-z0-9_]+ = mysqlTable\(' drizzle/schema.ts || true)
+          echo "mysqlTable definitions: $tables (floor: $MIN_TABLES)"
+          if [ "$tables" -lt "$MIN_TABLES" ]; then
+            echo "::error::Expected at least $MIN_TABLES MySQL tables, found $tables"
             exit 1
           fi
-          echo "Schema tables verified: 58 MySQL tables"
 
-          echo "Verifying no PostgreSQL dependencies in schema..."
-          if grep -q "pgTable" drizzle/schema.ts; then
-            echo "ERROR: pgTable found in drizzle/schema.ts. PostgreSQL is strictly prohibited."
+          if grep -q 'pgTable' drizzle/schema.ts; then
+            echo "::error::pgTable found in drizzle/schema.ts. PostgreSQL is strictly prohibited."
+            exit 1
+          fi
+
+          if grep -qE '"(pg|postgres|@neondatabase/[^"]*)"' package.json; then
+            echo "::error::A PostgreSQL driver dependency was found in package.json. MySQL only."
             exit 1
           fi
           echo "Architectural invariants satisfied."
+          echo "::endgroup::"
 
       - name: Run TypeScript Typecheck
         run: pnpm check
+
+      - name: Install Playwright Browsers (used by the executive PDF report test)
+        run: pnpm exec playwright install --with-deps chromium
 
       - name: Run Complete Test Suite
         run: pnpm test
@@ -110,64 +165,99 @@ jobs:
           tags: family-app:latest
 
   # --------------------------------------------------------------------------
-  # 3. Production Deployment with Automated Rollback on Readiness Failure
+  # 3. Production Deployment with Readiness Verification
+  #
+  # This job performs no deployment unless a target is configured. When the
+  # repository variables and secret below are missing it reports a skip notice
+  # naming exactly what is missing and exits successfully, so a green run never
+  # implies a deployment happened.
+  #
+  # Required to enable it (Settings > Secrets and variables > Actions):
+  #   vars.DEPLOY_HOST      hostname or IP of the server (e.g. OCI free tier VM)
+  #   vars.DEPLOY_USER      ssh user on that server
+  #   vars.DEPLOY_PATH      directory holding docker-compose.yml and .env
+  #   vars.HEALTHCHECK_URL  public base URL, e.g. https://wealth.example.com
+  #   secrets.DEPLOY_SSH_KEY  private key authorised on that server
   # --------------------------------------------------------------------------
   deploy_and_verify:
     name: Production Deployment & Verification
     needs: docker_build
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    environment: production
     steps:
-      - name: Checkout Deployment Scripts
-        uses: actions/checkout@v4
-
-      - name: Execute Deployment & Readiness Probe
+      - name: Check deployment configuration
+        id: config
         shell: bash
         env:
-          TARGET_URL: "http://localhost:3000"
+          DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ vars.DEPLOY_USER }}
+          DEPLOY_PATH: ${{ vars.DEPLOY_PATH }}
+          HEALTHCHECK_URL: ${{ vars.HEALTHCHECK_URL }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
         run: |
-          echo "=========================================================="
-          echo " Initiating Deployment with Automated Health Verification "
-          echo "=========================================================="
+          set -euo pipefail
+          missing=""
+          [ -n "${DEPLOY_HOST:-}" ] || missing="$missing vars.DEPLOY_HOST"
+          [ -n "${DEPLOY_USER:-}" ] || missing="$missing vars.DEPLOY_USER"
+          [ -n "${DEPLOY_PATH:-}" ] || missing="$missing vars.DEPLOY_PATH"
+          [ -n "${HEALTHCHECK_URL:-}" ] || missing="$missing vars.HEALTHCHECK_URL"
+          [ -n "${DEPLOY_SSH_KEY:-}" ] || missing="$missing secrets.DEPLOY_SSH_KEY"
 
-          # Simulation of deployment step on target host
-          echo "[DEPLOY] Pulling latest image and applying rolling container update..."
-
-          # Verification Loop against /readyz
-          MAX_ATTEMPTS=12
-          ATTEMPT=0
-          IS_READY=0
-
-          echo "[VERIFY] Polling /readyz probe (max 60s)..."
-          while [ $ATTEMPT -lt $MAX_ATTEMPTS ]; do
-            ATTEMPT=$((ATTEMPT + 1))
-            HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$TARGET_URL/readyz" || echo "000")
-
-            if [ "$HTTP_STATUS" = "200" ]; then
-              echo "[SUCCESS] /readyz responded HTTP 200 Ready on attempt $ATTEMPT."
-              IS_READY=1
-              break
-            fi
-
-            echo "[WAIT] Attempt $ATTEMPT/$MAX_ATTEMPTS: received HTTP $HTTP_STATUS, retrying in 5s..."
-            sleep 5
-          done
-
-          # Automated Rollback Trigger if Readiness Fails
-          if [ $IS_READY -ne 1 ]; then
-            echo "=========================================================="
-            echo " CRITICAL ALERT: Readiness probe failed after 60 seconds! "
-            echo " Triggering AUTOMATIC ROLLBACK to previous stable release "
-            echo "=========================================================="
-            
-            # Rollback command:
-            # docker compose -f docker-compose.yml stop app
-            # docker tag family_app:previous family_app:latest
-            # docker compose -f docker-compose.yml up -d app
-            echo "[ROLLBACK] Previous container state restored."
-            echo "[ROLLBACK] Verifying rollback readiness probe..."
-            
-            exit 1
+          if [ -n "$missing" ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Deployment skipped::No deployment target is configured, so nothing was deployed. Missing:$missing. See OCI_DEPLOYMENT_GUIDE.md to provision the host, then set these in Settings > Secrets and variables > Actions."
+            echo "Deployment skipped. Missing:$missing"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "Deployment target configured: ${DEPLOY_USER}@${DEPLOY_HOST}:${DEPLOY_PATH}"
           fi
 
-          echo "[DEPLOY] Deployment completed successfully and verified healthy."
+      - name: Deploy over SSH
+        if: steps.config.outputs.ready == 'true'
+        shell: bash
+        env:
+          DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ vars.DEPLOY_USER }}
+          DEPLOY_PATH: ${{ vars.DEPLOY_PATH }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "$DEPLOY_HOST" >> ~/.ssh/known_hosts 2>/dev/null || true
+
+          ssh -i ~/.ssh/deploy_key -o BatchMode=yes "$DEPLOY_USER@$DEPLOY_HOST" \
+            "cd '$DEPLOY_PATH' && docker compose pull && docker compose up -d --remove-orphans && docker compose ps"
+
+      - name: Verify readiness
+        if: steps.config.outputs.ready == 'true'
+        shell: bash
+        env:
+          HEALTHCHECK_URL: ${{ vars.HEALTHCHECK_URL }}
+        run: |
+          set -euo pipefail
+          url="${HEALTHCHECK_URL%/}/readyz"
+          for attempt in $(seq 1 12); do
+            status=$(curl -s -o /dev/null -w '%{http_code}' "$url" || echo '000')
+            if [ "$status" = "200" ]; then
+              echo "::notice title=Deployment verified::$url returned HTTP 200 on attempt $attempt."
+              exit 0
+            fi
+            echo "Attempt $attempt/12: $url returned HTTP $status, retrying in 5s"
+            sleep 5
+          done
+          echo "::error title=Readiness failed::$url never returned HTTP 200 after 60s. The new release is running but unhealthy. No automatic rollback is configured; to roll back, ssh to the host and run 'docker compose down && docker tag family_app:previous family_app:latest && docker compose up -d' from $DEPLOY_PATH."
+          exit 1
+
+      - name: Report skip in the run summary
+        if: steps.config.outputs.ready != 'true'
+        shell: bash
+        run: |
+          {
+            echo "### Deployment skipped"
+            echo ""
+            echo "No deployment target is configured, so this run did not deploy anything."
+            echo "Set the repository variables and secret listed at the top of the deploy job to enable it."
+          } >> "$GITHUB_STEP_SUMMARY"
